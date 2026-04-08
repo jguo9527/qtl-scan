@@ -1,0 +1,325 @@
+---
+title: "QTL Scan Report"
+author: "Generated from qtl-scan data"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  github_document:
+    toc: true
+    toc_depth: 3
+---
+
+## Overview
+
+This report reproduces a streamlined QTL scan workflow from `qtl-scan.R` using the files in this repository.
+
+It performs:
+
+1. Data import from the MapQTL-format genotype/map/phenotype files.
+2. Genotype probability calculation.
+3. Interval mapping (`scanone`, Haley-Knott).
+4. Peak extraction for each mapped trait.
+5. Visualization of genome-wide LOD profiles for high-signal traits.
+
+## Setup
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 10,
+  fig.height = 6,
+  dpi = 120
+)
+
+if (!requireNamespace("qtl", quietly = TRUE)) {
+  stop("Package 'qtl' is required. Install with install.packages('qtl').")
+}
+
+library(qtl)
+```
+
+```{r config}
+# Choose one: "P1", "P2", "composite"
+cross_choice <- "P1"
+
+# Analysis controls
+scan_step <- 1
+error_prob <- 0.01
+top_n_traits <- 6
+lod_floor <- 3.0
+
+# Optional permutation test for the top trait
+run_permutation <- TRUE
+n_perm <- 200
+```
+
+## Input Files
+
+```{r paths}
+get_cross_files <- function(choice = c("P1", "P2", "composite")) {
+  choice <- match.arg(choice)
+  base <- switch(
+    choice,
+    P1 = "P1_QTLscan",
+    P2 = "P2_QTLscan",
+    composite = "composit_QTLscan"
+  )
+
+  list(
+    genfile = file.path(base, switch(choice,
+      P1 = "PCG_P1_geno.txt",
+      P2 = "PCG_P2_geno.txt",
+      composite = "PCG_composit_geno.txt"
+    )),
+    mapfile = file.path(base, switch(choice,
+      P1 = "PCG_P1_map.txt",
+      P2 = "PCG_P2_map.txt",
+      composite = "PCG_composit_map.txt"
+    )),
+    phefile = file.path(base, "PCG_pheno.txt")
+  )
+}
+
+clean_mapqtl_pheno <- function(phefile) {
+  lines <- readLines(phefile, warn = FALSE)
+  if (length(lines) < 5) {
+    stop("Phenotype file seems too short: ", phefile)
+  }
+
+  # Fix merged header tokens like "D32016_LL" and "D32017_LL".
+  lines[5] <- gsub("(D3)([0-9]{4}[_[:alnum:]]+)", "\\1 \\2", lines[5], perl = TRUE)
+
+  # Keep ntrt in sync with the parsed header width.
+  hdr_tokens <- strsplit(trimws(lines[5]), "[[:space:]]+")[[1]]
+  lines[2] <- paste0("ntrt=", length(hdr_tokens))
+
+  # Fix merged numeric values like "226.6251.698752741" -> "226.625 1.698752741".
+  # Apply repeatedly in case a line contains multiple merged boundaries.
+  for (i in 6:length(lines)) {
+    prev <- ""
+    cur <- lines[i]
+    while (!identical(prev, cur)) {
+      prev <- cur
+      cur <- gsub("([0-9]\\.[0-9]{3,})(?=[0-9]\\.)", "\\1 ", cur, perl = TRUE)
+    }
+    lines[i] <- cur
+  }
+
+  tmp <- tempfile(pattern = "pcg_pheno_clean_", fileext = ".txt")
+  writeLines(lines, tmp)
+  tmp
+}
+
+files <- get_cross_files(cross_choice)
+files
+
+missing_files <- files[!file.exists(unlist(files))]
+if (length(missing_files) > 0) {
+  stop("Missing input files: ", paste(names(missing_files), collapse = ", "))
+}
+```
+
+## Load Cross Data
+
+```{r read-cross}
+phefile_clean <- clean_mapqtl_pheno(files$phefile)
+
+pcg <- read.cross(
+  format = "mapqtl",
+  genfile = files$genfile,
+  phefile = phefile_clean,
+  mapfile = files$mapfile
+)
+
+pcg <- jittermap(pcg)
+
+cat("Individuals:", nind(pcg), "\n")
+cat("Chromosomes:", nchr(pcg), "\n")
+cat("Phenotypes:", ncol(pcg$pheno), "\n")
+```
+
+```{r map-overview, fig.height=7}
+ok_plot <- TRUE
+tryCatch(
+  {
+    plot(pcg, main = paste("Marker map:", cross_choice))
+  },
+  error = function(e) {
+    ok_plot <<- FALSE
+  }
+)
+
+if (!ok_plot) {
+  chr_counts <- nmar(pcg)
+  barplot(
+    chr_counts,
+    las = 2,
+    ylab = "Number of markers",
+    main = paste("Marker counts by chromosome:", cross_choice),
+    cex.names = 0.8
+  )
+}
+```
+
+## Preprocessing
+
+```{r preprocess}
+pcg_prob <- calc.genoprob(
+  pcg,
+  step = scan_step,
+  error.prob = error_prob
+)
+
+pheno_is_numeric <- vapply(pcg_prob$pheno, is.numeric, logical(1))
+pheno_cols <- which(pheno_is_numeric)
+
+is_valid_trait <- function(x) {
+  x <- x[!is.na(x)]
+  length(x) >= 10 && stats::sd(x) > 0
+}
+
+pheno_cols <- pheno_cols[vapply(pcg_prob$pheno[pheno_cols], is_valid_trait, logical(1))]
+
+if (length(pheno_cols) == 0) {
+  stop("No numeric phenotype columns were found for QTL scanning.")
+}
+
+pheno_names <- colnames(pcg_prob$pheno)
+if (is.null(pheno_names)) {
+  pheno_names <- paste0("Trait_", seq_len(ncol(pcg_prob$pheno)))
+}
+
+data.frame(
+  pheno_col = pheno_cols,
+  trait = pheno_names[pheno_cols],
+  row.names = NULL
+)
+```
+
+## Genome Scans Across Traits
+
+```{r scan-all-traits}
+scan_list <- lapply(pheno_cols, function(i) {
+  out <- tryCatch(
+    scanone(pcg_prob, pheno.col = i, method = "hk"),
+    error = function(e) NULL
+  )
+  if (is.null(out) || nrow(out) == 0) {
+    return(NULL)
+  }
+  list(
+    pheno_col = i,
+    trait = pheno_names[i],
+    out = out
+  )
+})
+
+scan_list <- Filter(Negate(is.null), scan_list)
+
+if (length(scan_list) == 0) {
+  stop("No valid trait scans were produced. Check phenotype formatting and trait columns.")
+}
+
+peak_table <- do.call(rbind, lapply(scan_list, function(out) {
+  lod_col <- 3
+  idx <- which.max(out$out[, lod_col])
+  data.frame(
+    pheno_col = out$pheno_col,
+    trait = out$trait,
+    chr = as.character(out$out$chr[idx]),
+    pos_cM = out$out$pos[idx],
+    max_lod = out$out[idx, lod_col],
+    stringsAsFactors = FALSE
+  )
+}))
+
+peak_table <- peak_table[order(peak_table$max_lod, decreasing = TRUE), ]
+row.names(peak_table) <- NULL
+peak_table
+```
+
+```{r top-peaks-table}
+top_peaks <- subset(peak_table, max_lod >= lod_floor)
+
+if (nrow(top_peaks) == 0) {
+  top_peaks <- head(peak_table, min(top_n_traits, nrow(peak_table)))
+} else {
+  top_peaks <- head(top_peaks, min(top_n_traits, nrow(top_peaks)))
+}
+
+knitr::kable(
+  top_peaks,
+  digits = 3,
+  caption = paste0(
+    "Traits with reasonable peak signal (LOD >= ",
+    lod_floor,
+    ", top ",
+    top_n_traits,
+    " shown)"
+  )
+)
+```
+
+## LOD Profiles For Traits With Strong Peaks
+
+```{r lod-profiles, fig.height=7}
+par(mfrow = c(ceiling(nrow(top_peaks) / 2), 2), mar = c(3.5, 3.5, 2.5, 1))
+
+for (i in seq_len(nrow(top_peaks))) {
+  ph_col <- top_peaks$pheno_col[i]
+  trait_name <- top_peaks$trait[i]
+  out <- scan_list[[which(vapply(scan_list, function(x) x$pheno_col, integer(1)) == ph_col)]]$out
+
+  plot(
+    out,
+    ylab = "LOD",
+    main = paste0("Trait: ", trait_name)
+  )
+  abline(h = lod_floor, lty = 2, col = "gray40")
+}
+```
+
+## Example Permutation Threshold (Top Trait)
+
+```{r permutation-threshold}
+if (run_permutation) {
+  best_trait_col <- top_peaks$pheno_col[1]
+  best_trait_name <- top_peaks$trait[1]
+
+  operm <- scanone(
+    pcg_prob,
+    pheno.col = best_trait_col,
+    method = "hk",
+    n.perm = n_perm
+  )
+
+  thresh_05 <- summary(operm, alpha = 0.05)
+  thresh_10 <- summary(operm, alpha = 0.10)
+
+  cat("Top trait:", best_trait_name, "(column", best_trait_col, ")\n")
+  cat("Permutation threshold alpha=0.10:", thresh_10, "\n")
+  cat("Permutation threshold alpha=0.05:", thresh_05, "\n")
+}
+```
+
+```{r top-trait-with-threshold, fig.height=6}
+if (run_permutation) {
+  best_trait_col <- top_peaks$pheno_col[1]
+  best_out <- scan_list[[which(vapply(scan_list, function(x) x$pheno_col, integer(1)) == best_trait_col)]]$out
+
+  plot(
+    best_out,
+    ylab = "LOD",
+    main = paste0("Top trait with permutation threshold: ", top_peaks$trait[1])
+  )
+  abline(h = as.numeric(summary(operm, alpha = 0.05)), col = "red", lty = 2)
+  legend(
+    "topright",
+    legend = c("Genome scan", "Permutation alpha=0.05"),
+    lty = c(1, 2),
+    col = c("black", "red"),
+    bty = "n"
+  )
+}
+```
